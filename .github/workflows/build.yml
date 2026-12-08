@@ -1,1 +1,163 @@
+name: Build Redmi AX6000 512MB (full plugins)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+env:
+  REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-6.6
+  REPO_BRANCH: openwrt-24.10-6.6
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 云编译最常见失败原因是磁盘不足，先清理
+      - name: Free disk space
+        run: |
+          echo "===== 清理前 ====="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force || true
+          echo "===== 清理后 ====="
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib \
+            g++-multilib gettext git libncurses-dev libssl-dev \
+            python3 python3-pyelftools rsync swig unzip zlib1g-dev \
+            file wget xz-utils ccache libelf-dev
+
+      # 浅克隆，只取一个分支
+      - name: Clone ImmortalWrt source
+        run: |
+          git clone --depth=1 -b $REPO_BRANCH --single-branch $REPO_URL openwrt
+
+      - name: Update feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # 用本地已验证成功的完整配置（含 HNAT + 全部插件 + 中文）
+      # 关键：config.seed 必须和 build.yml 一起放在仓库同一个目录层级
+      - name: Generate config
+        working-directory: openwrt
+        run: |
+          # ★★★ 512M NAND 硬改关键：官方默认 ubi 分区只有 0x6e00000(110MB)，
+          #     必须改成 0x1ea00000(490MB) 才能匹配 512M 闪存 + U-Boot 的 490m 布局。
+          #     不改这一步，固件刷进去内核挂载不了 rootfs，表现为"刷完起不来"。
+          DTS="target/linux/mediatek/dts/mt7986a-xiaomi-redmi-router-ax6000-ubootmod.dts"
+          echo "===== DTS 修改前 ====="
+          grep -A2 'partition@600000' "$DTS"
+          sed -i 's/reg = <0x600000 0x6e00000>/reg = <0x600000 0x1ea00000>/' "$DTS"
+          echo "===== DTS 修改后（应为 0x1ea00000）====="
+          grep -A2 'partition@600000' "$DTS"
+
+          # ★★★ 2G 运存关键：官方 ax6000 DTS 内存按原厂 512MB(0x20000000) 写，
+          #     硬改成 2G 后要改成 0x80000000。此写法与源码内 2G 机型
+          #     (mt7986a-supergateway-s20-common.dtsi) 完全一致，安全。
+          DTSI="target/linux/mediatek/dts/mt7986a-xiaomi-redmi-router-ax6000.dtsi"
+          echo "===== 内存 DTSI 修改前 ====="
+          grep -A2 'memory {' "$DTSI" | head -3
+          sed -i 's/reg = <0 0x40000000 0 0x20000000>/reg = <0 0x40000000 0 0x80000000>/' "$DTSI"
+          echo "===== 内存 DTSI 修改后（应为 0x80000000 = 2G）====="
+          grep -A2 'memory {' "$DTSI" | head -3
+
+          # 设 Argon 为默认主题 + 简体中文（原 diy-part2.sh 的功能，脚本不跑故移到这里）
+          LUCI_CFG="feeds/luci/modules/luci-base/root/etc/config/luci"
+          if [ -f "$LUCI_CFG" ]; then
+            sed -i 's#option mediaurlbase.*#option mediaurlbase /luci-static/argon#' "$LUCI_CFG"
+            sed -i 's#option lang.*#option lang zh_Hans#' "$LUCI_CFG"
+            echo "已设默认主题 Argon + 中文"
+            grep -E 'mediaurlbase|option lang' "$LUCI_CFG"
+          fi
+
+          # ★★★ iStore 应用商店（第三方源 linkease/istore，官方 feed 没有）
+          echo "===== 引入 iStore 源 ====="
+          echo 'src-git istore https://github.com/linkease/istore.git;main' >> feeds.conf.default
+          ./scripts/feeds update istore
+          ./scripts/feeds install -p istore luci-app-store
+
+          cp ../config.seed .config
+          make defconfig
+
+          # ★★★ 强制启用新增包（不依赖 config.seed 新旧，避免旧 seed 里写成 is not set）
+          #     先删掉已有行（无论 =y 还是 is not set），再统一追加 =y，第二次 defconfig 自动补依赖
+          echo "===== 强制启用新增包 ====="
+          for p in \
+            luci-app-filemanager \
+            luci-i18n-filemanager-zh-cn \
+            luci-app-autoreboot \
+            luci-i18n-autoreboot-zh-cn \
+            luci-app-openclash \
+            luci-app-store luci-lib-taskd luci-lib-xterm taskd \
+            ip-full kmod-tun ca-bundle; do
+            sed -i "/^# CONFIG_PACKAGE_${p} is not set/d" .config
+            sed -i "/^CONFIG_PACKAGE_${p}=/d" .config
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+          done
+          make defconfig
+
+          echo "===== 确认机型已选中 ====="
+          grep 'DEVICE_xiaomi_redmi-router-ax6000-ubootmod' .config || true
+          echo "===== 确认 HNAT 与插件 ====="
+          grep -E 'kmod-mediatek_hnat|luci-app-smartdns|luci-app-upnp|luci-theme-argon' .config || true
+          echo "===== 确认新增包本次全部保留（缺一会有 !!! 警告）====="
+          for p in luci-app-filemanager luci-app-autoreboot luci-app-openclash luci-app-store; do
+            if grep -q "CONFIG_PACKAGE_${p}=y" .config; then
+              echo "OK   $p"
+            else
+              echo "!!! 缺失 $p !!!"
+            fi
+          done
+
+      - name: Download packages
+        working-directory: openwrt
+        run: make -j$(nproc) download
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          export FORCE_UNSAFE_CONFIGURE=1
+          set +e
+          echo "===== 首次编译：2 并行 + 详细输出 ====="
+          make -j2 V=s 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 0 ]; then
+            echo "===== 首次失败：单线程重试（避开内存不足） ====="
+            make -j1 V=s 2>&1 | tee -a build.log
+            RC=${PIPESTATUS[0]}
+            echo "===== 错误关键词汇总（病根在这里） ====="
+            grep -iE 'error:|fatal error:|Killed|No space|Error [0-9]' build.log | tail -60 || true
+          fi
+          echo "===== 编译退出码: $RC ====="
+          echo "===== 实际产出的固件文件 ====="
+          find bin/targets -type f \( -name '*.bin' -o -name '*.ubi' -o -name '*.itb' \) -exec ls -lh {} \; 2>/dev/null || true
+          exit $RC
+
+      # 无论成功失败都打印磁盘，方便排查
+      - name: Show disk usage
+        if: always()
+        run: df -h /
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: AX6000-firmware
+          path: |
+            openwrt/bin/targets/mediatek/filogic/*.bin
+            openwrt/bin/targets/mediatek/filogic/*.ubi
+            openwrt/bin/targets/mediatek/filogic/*.itb
+            openwrt/bin/targets/mediatek/filogic/*.img
+          if-no-files-found: warn
+          retention-days: 7
 
